@@ -40,6 +40,7 @@ I don't plan on releasing through Play Store nor F-Droid. You can get PulseLibre
 - Start and stop a timer (default 4 minutes).
 - Display battery level and charging status.
 - Compatible with Android and iOS devices.
+- Support, optional: after a few finished sessions the app may show a small card (at most three times, with "Not now" and "Don't ask again"), and the main screen keeps a "Support the project" link. Both only open a page in your browser, the app itself still makes no network request and needs no Internet permission.
 - Does not require Internet permission. No tracking. It needs location and bluetooth permission - location is because Bluetooth scanning could reveal your location, so scanning does not work otherwise. But since there is no Internet permission, the app can't do anything with the location anyway.
 
 ## Protocol

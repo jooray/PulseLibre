@@ -14,6 +14,7 @@ import {
   Modal,
   ScrollView,
   FlatList,
+  Linking,
 } from 'react-native';
 import Slider from '@react-native-community/slider';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -29,6 +30,8 @@ import {
 } from 'react-native-permissions';
 import { Buffer } from 'buffer'; // Import Buffer for base64 encoding
 import KeepAwake from 'react-native-keep-awake';
+import SupportAsk from './support/SupportAsk';
+import * as Support from './support/engine';
 
 // Initialize BLE Manager
 const manager = new BleManager();
@@ -53,6 +56,7 @@ const STORAGE_KEY_STRENGTH = '@pulselibre/strength';
 const STORAGE_KEY_TIMER = '@pulselibre/timer';
 const STORAGE_KEY_SESSIONS = '@pulselibre/sessions';
 const STORAGE_KEY_DAILY_GOAL = '@pulselibre/dailyGoal';
+const STORAGE_KEY_SUPPORT = 'support.v1';
 const DEFAULT_DAILY_GOAL = 2;
 // Minimum runtime (seconds) for a session to count toward the daily goal
 const MIN_COUNTING_SECONDS = 60;
@@ -159,10 +163,52 @@ const App = () => {
   const isReconnectingRef = useRef(false);
   const sessionStartRef = useRef(null);
 
+  // Support ask: local state only, no network (the strip opens the checkout in the browser)
+  const supportRef = useRef(Support.initialState());
+  const supportLoadedRef = useRef(false);
+  const [askVisible, setAskVisible] = useState(false);
+
   const colorScheme = useColorScheme();
   const isDarkMode = colorScheme === 'dark';
   const backgroundColor = isDarkMode ? '#0F1419' : '#F3F4F6';
   const styles = getStyles(isDarkMode);
+
+  const saveSupport = next => {
+    supportRef.current = next;
+    AsyncStorage.setItem(STORAGE_KEY_SUPPORT, JSON.stringify(next)).catch(e =>
+      console.error('Failed to persist support state:', e)
+    );
+  };
+
+  const openSupport = placement => {
+    Linking.openURL(Support.checkoutUrl(placement, isDarkMode)).catch(e =>
+      console.error('Could not open the support page:', e)
+    );
+  };
+
+  // Support ask: count one day of use per calendar day (launch or return to foreground)
+  useEffect(() => {
+    const launch = () => {
+      if (supportLoadedRef.current) {
+        saveSupport(Support.onLaunch(supportRef.current, Support.localDay()));
+      }
+    };
+    (async () => {
+      try {
+        const raw = await AsyncStorage.getItem(STORAGE_KEY_SUPPORT);
+        supportRef.current = raw === null ? Support.initialState() : Support.parseState(raw);
+      } catch {
+        supportRef.current = Support.initialState();
+      } finally {
+        supportLoadedRef.current = true;
+        launch();
+      }
+    })();
+    const sub = AppState.addEventListener('change', st => {
+      if (st === 'active') launch();
+    });
+    return () => sub.remove();
+  }, []);
 
   // Load persisted preferences and session log on mount
   useEffect(() => {
@@ -690,6 +736,7 @@ const App = () => {
     }
 
     console.log('Start button pressed.');
+    setAskVisible(false); // the support strip never shows during or right before a session
     sessionStartRef.current = {
       time: Date.now(),
       plannedSeconds: timer * 60,
@@ -739,6 +786,17 @@ const App = () => {
       console.log('Logging session:', newSession);
       setSessions(prev => [newSession, ...prev]);
       sessionStartRef.current = null;
+
+      // A finished session that counts is the moment of value for the support ask
+      if (actualSeconds >= MIN_COUNTING_SECONDS && supportLoadedRef.current) {
+        const today = Support.localDay();
+        let st = Support.onAction(supportRef.current);
+        if (Support.shouldAsk(st, { today, momentOfValue: true, busy: false })) {
+          st = Support.onShown(st, today);
+          setAskVisible(true);
+        }
+        saveSupport(st);
+      }
     }
 
     setIsRunning(false);
@@ -1088,6 +1146,30 @@ const App = () => {
               📋 Session History{sessions.length > 0 ? ` (${sessions.length})` : ''}
             </Text>
           </TouchableOpacity>
+
+          {askVisible && !isRunning && (
+            <SupportAsk
+              isDark={isDarkMode}
+              onSupport={() => {
+                saveSupport(Support.onSupportTapped(supportRef.current));
+                setAskVisible(false);
+                openSupport('session-summary');
+              }}
+              onLater={() => setAskVisible(false)}
+              onNever={() => {
+                saveSupport(Support.onDeclined(supportRef.current));
+                setAskVisible(false);
+              }}
+            />
+          )}
+
+          <TouchableOpacity
+            style={styles.supportLink}
+            onPress={() => openSupport('menu')}
+            accessibilityRole="link"
+          >
+            <Text style={styles.supportLinkText}>Support the project</Text>
+          </TouchableOpacity>
         </View>
       </ScrollView>
 
@@ -1356,6 +1438,17 @@ const getStyles = isDarkMode =>
       justifyContent: 'center',
       borderWidth: 1,
       borderColor: isDarkMode ? '#374151' : '#E5E7EB',
+    },
+    supportLink: {
+      marginTop: 8,
+      minHeight: 44,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    supportLinkText: {
+      fontSize: 14,
+      color: isDarkMode ? '#9CA3AF' : '#4B5563',
+      textDecorationLine: 'underline',
     },
     logsButtonText: {
       fontSize: 16,
