@@ -76,6 +76,8 @@ package-lock.json
 ios/Podfile.lock
 
 CLAUDE.md
-AGENTS.md
 .claude/
 .env
+
+# release builds copied into the tree
+*.apk
