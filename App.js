@@ -158,6 +158,8 @@ const App = () => {
   const intervalRef = useRef(null);
   const keepaliveRef = useRef(null);
   const statusPollRef = useRef(null);
+  const sessionRef = useRef({}); // the running session as it is now, for the same readers
+  const sessionEndRef = useRef(null); // wall-clock end of the session
   const connectedDeviceRef = useRef(null); // what timers and listeners read: they outlive the render that made them
   const appStateRef = useRef(AppState.currentState);
   const disconnectSubscriptionRef = useRef(null);
@@ -307,6 +309,8 @@ const App = () => {
     // re-register the AppState listener on every reconnect.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  sessionRef.current = { isRunning, strength };
 
   // Remember the connected device for the screen and for timers alike
   const rememberDevice = (device) => {
@@ -495,7 +499,7 @@ const App = () => {
 
   // Scan for BLE devices
   const scanForDevices = () => {
-    if (scanning || connectedDevice) {
+    if (scanning || connectedDeviceRef.current) {
       console.log('Scan already in progress or device already connected.');
       return;
     }
@@ -569,7 +573,8 @@ const App = () => {
       startStatusPolling(STATUS_POLL_INTERVAL);
 
       // If a session was running, resume it with full start sequence
-      if (isRunning && remainingTime > 0) {
+      const session = sessionRef.current;
+      if (session.isRunning && sessionEndRef.current > Date.now()) {
         console.log('Resuming session after reconnection...');
         await sendCommand('+\n', connected);
         await sendCommand('-\n', connected);
@@ -580,7 +585,7 @@ const App = () => {
         await sleep(450);
         await sendCommand('0\n', connected);
         await sleep(450);
-        await sendCommand(`${strength}\n`, connected);
+        await sendCommand(`${sessionRef.current.strength}\n`, connected);
         await sleep(250);
         await sendCommand('D\n', connected);
         await sendCommand('E\n', connected);
@@ -752,6 +757,7 @@ const App = () => {
     };
     setIsRunning(true);
     setRemainingTime(timer * 60); // Set remaining time in seconds
+    sessionEndRef.current = Date.now() + timer * 60 * 1000;
 
     // Full startup ramp sequence (from official APK beginSession)
     await sendCommand('+\n'); // rampUp (writeWithResponse)
@@ -826,16 +832,15 @@ const App = () => {
     if (isRunning && remainingTime > 0) {
       console.log(`Timer started: ${remainingTime} seconds remaining.`);
       intervalRef.current = setInterval(() => {
-        setRemainingTime(prevTime => {
-          if (prevTime <= 1) {
-            clearInterval(intervalRef.current);
-            console.log('Timer ended.');
-            handleStop(); // Automatically stop when timer reaches zero
-            return 0;
-          }
-          return prevTime - 1;
-        });
-      }, 1000); // Decrement every second
+        // From the clock, not by counting ticks: ticks stop while the app sleeps
+        const left = Math.max(0, Math.ceil((sessionEndRef.current - Date.now()) / 1000));
+        setRemainingTime(left);
+        if (left === 0) {
+          clearInterval(intervalRef.current);
+          console.log('Timer ended.');
+          handleStop(); // Automatically stop when timer reaches zero
+        }
+      }, 1000);
     }
 
     return () => {
