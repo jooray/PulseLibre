@@ -158,6 +158,7 @@ const App = () => {
   const intervalRef = useRef(null);
   const keepaliveRef = useRef(null);
   const statusPollRef = useRef(null);
+  const connectedDeviceRef = useRef(null); // what timers and listeners read: they outlive the render that made them
   const appStateRef = useRef(AppState.currentState);
   const disconnectSubscriptionRef = useRef(null);
   const isReconnectingRef = useRef(false);
@@ -307,22 +308,28 @@ const App = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Remember the connected device for the screen and for timers alike
+  const rememberDevice = (device) => {
+    connectedDeviceRef.current = device;
+    setConnectedDevice(device);
+  };
+
   // Handle app state changes
   const handleAppStateChange = (nextAppState) => {
     appStateRef.current = nextAppState;
     setAppState(nextAppState);
 
     // When app comes to foreground, refresh device status
-    if (nextAppState === 'active' && connectedDevice) {
+    if (nextAppState === 'active' && connectedDeviceRef.current) {
       console.log('App became active, refreshing device status...');
-      queryDeviceStatus(connectedDevice);
+      queryDeviceStatus(connectedDeviceRef.current);
     }
   };
 
   // Handle device disconnection - auto-reconnect
   const handleDisconnection = () => {
     console.log('Device disconnected, attempting to reconnect...');
-    setConnectedDevice(null);
+    rememberDevice(null);
     setBattery(null);
     setCharging(null);
 
@@ -407,7 +414,7 @@ const App = () => {
     }
     console.log(`Starting status polling every ${interval / 1000}s...`);
     statusPollRef.current = setInterval(() => {
-      queryDeviceStatus(connectedDevice);
+      queryDeviceStatus(connectedDeviceRef.current);
     }, interval);
   };
 
@@ -547,7 +554,7 @@ const App = () => {
         }
       );
 
-      setConnectedDevice(connected);
+      rememberDevice(connected);
 
       // Subscribe to notifications
       subscribeToNotifications(connected);
