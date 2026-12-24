@@ -27,7 +27,7 @@ environment needs to be rebuilt or another machine hits the same problems.
    developer directory ... is a command line tools instance".
 
 2. **Use Homebrew's Ruby, not the system one.** macOS ships Ruby 2.6, which is too
-   old for the gems in `Gemfile.lock` (activesupport 7.2 needs Ruby 3.1 or newer).
+   old for the gems in `Gemfile.lock` (nap 1.2, through CocoaPods, needs Ruby 3.3 or newer).
    Homebrew's Ruby brings a current Bundler with it.
 
    ```bash
