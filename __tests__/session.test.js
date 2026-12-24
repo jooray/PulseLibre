@@ -312,7 +312,7 @@ describe('a running session', () => {
     await strengthButton('−');
     await scanFinds(device);
     await advance(4000);
-    expect(device.commands()).toEqual(start(4));
+    expect(device.commands()).toEqual(['+', '-', '0', '4', '0', '4', 'D', 'E']);
   });
 
   it('closing the app while it waits to reconnect starts no new scan', async () => {
@@ -334,5 +334,220 @@ describe('a running session', () => {
     await advance(15000);
     expect(device.commands()).toEqual([...before, ...STOP]);
     expect(manager.cancelDeviceConnection).toHaveBeenCalledWith('device-1');
+  });
+
+  const setTo2 = async () => { for (let i = 0; i < 3; i++) await strengthButton('−'); device.sent.length = 0; };
+
+  it('resume never exceeds the strength on screen', async () => {
+    await setTo2();
+    await dropFor(5000);
+    await advance(4000);
+    const levels = device.commands().filter(c => /^\d$/.test(c)).map(Number);
+    expect(device.commands()).toContain('D');
+    expect(Math.max(...levels)).toBeLessThanOrEqual(2);
+  });
+
+  it('strength raised after the link died but before it was reported', async () => {
+    device.gone = true;                       // out of range, no event yet
+    manager.startDeviceScan.mockImplementation(() => {});
+    await strengthButton('+');                // write fails: this is what reports the loss
+    await advance(5000);
+    device.sent.length = 0;
+    await scanFinds(device);
+    await advance(4000);
+    expect(device.commands()).toEqual(start(5));
+  });
+
+  it('a stop still completes when the app closes right after Stop', async () => {
+    device.latency = 50;
+    manager.cancelDeviceConnection.mockImplementation(async () => { device.gone = true; });
+    await press('■ Stop');
+    await act(async () => tree.unmount());
+    tree = null;
+    await advance(2000);
+    manager.cancelDeviceConnection.mockResolvedValue(null);
+    expect(device.commands().slice(-3)).toEqual(STOP);
+  });
+
+  it('a stop refused by a live connection is tried again', async () => {
+    const write = device.writeCharacteristicWithResponseForService;
+    let refuse = 3;
+    device.writeCharacteristicWithResponseForService = async (...a) => {
+      if (refuse-- > 0) throw new Error('Characteristic 6e400002 write failed for device device-1');
+      return write(...a);
+    };
+    await press('■ Stop');
+    await advance(60000);
+    expect(device.commands()).toEqual(STOP);
+  });
+
+  it('an owed stop goes to its device although another one is nearby', async () => {
+    const other = fakeDevice('device-2');
+    manager.connectToDevice.mockImplementation(async id => {
+      if (id === other.id) return other;
+      device.gone = false; return device;
+    });
+    await drop();
+    await advance(3000);
+    await press('■ Stop');
+    device.sent.length = 0;
+    await scanFinds(other, device);
+    await advance(20000);
+    expect(device.commands()).toEqual(STOP);
+  });
+
+  it('looks again after a scan error (Bluetooth off and on)', async () => {
+    await drop();
+    manager.startDeviceScan.mockImplementation((u, o, cb) => cb(new Error('BluetoothLE is powered off'), null));
+    await advance(1500);
+    manager.startDeviceScan.mockImplementation((u, o, cb) => cb(null, device)); // on again
+    device.gone = false;
+    device.sent.length = 0;
+    await advance(120000);
+    expect(device.commands().length).toBeGreaterThan(0); // resume, or at least the stop
+  });
+
+  it('closing while the reconnect is under way still stops the device', async () => {
+    await drop();
+    await advance(3000);
+    let done;
+    manager.connectToDevice.mockImplementation(() => new Promise(r => { done = () => { device.gone = false; r(device); }; }));
+    await scanFinds(device);
+    device.sent.length = 0;
+    await act(async () => tree.unmount());
+    tree = null;
+    await act(async () => done());
+    await advance(5000);
+    expect(device.commands()).toEqual(STOP);
+  });
+
+  it('a dropout during the pulse does not leave the device above the screen', async () => {
+    await setTo2();
+    await dropFor(3000);
+    await advance(900);
+    await drop();
+    await advance(40000);
+    expect(Number(device.commands().filter(c => /^\d$/.test(c)).at(-1))).toBeLessThanOrEqual(2);
+  });
+
+  const NOT_STOPPED = 'Not stopped yet, waiting for the device. Take it off if you still feel it.';
+
+  it('says that the device is not stopped until the stop got through', async () => {
+    await drop();
+    await advance(3000);
+    expect(find(NOT_STOPPED)).toBeUndefined();
+    await press('■ Stop');
+    expect(find(NOT_STOPPED)).toBeDefined();
+    await scanFinds(device);
+    await advance(1000);
+    expect(find(NOT_STOPPED)).toBeUndefined();
+  });
+
+  it('a stop that is always refused drops the connection, says so once and goes on trying', async () => {
+    const write = device.writeCharacteristicWithResponseForService;
+    device.writeCharacteristicWithResponseForService = async () => { throw new Error('write failed'); };
+    manager.cancelDeviceConnection.mockClear();
+    await press('■ Stop');
+    await advance(20000);
+    expect(manager.cancelDeviceConnection.mock.calls.length).toBeGreaterThan(1);
+    expect(Alert.alert).toHaveBeenCalledTimes(1);
+    expect(Alert.alert).toHaveBeenCalledWith('Device Not Stopped', expect.anything(), expect.anything());
+    expect(find(NOT_STOPPED)).toBeDefined();
+    device.sent.length = 0;
+    device.writeCharacteristicWithResponseForService = write;
+    await advance(10000);
+    expect(device.commands()).toEqual(STOP);
+    expect(find(NOT_STOPPED)).toBeUndefined();
+  });
+
+  it('closing the app during repeated stops sends one clean stop', async () => {
+    const write = device.writeCharacteristicWithResponseForService;
+    let refuse = 3;
+    device.writeCharacteristicWithResponseForService = async (...a) => {
+      if (refuse-- > 0) throw new Error('write failed');
+      return write(...a);
+    };
+    await press('■ Stop');
+    await act(async () => tree.unmount());
+    tree = null;
+    await advance(10000);
+    expect(device.commands()).toEqual(STOP);
+    const sent = device.sent.length;
+    await advance(60000);
+    expect(device.sent.length).toBe(sent); // no polling is left behind
+  });
+
+  it('shows one alert while Bluetooth stays off, and resumes when it is back in time', async () => {
+    await drop();
+    manager.startDeviceScan.mockImplementation((u, o, cb) => cb(new Error('BluetoothLE is powered off'), null));
+    await advance(20000);
+    expect(Alert.alert).toHaveBeenCalledTimes(1);
+    manager.startDeviceScan.mockImplementation((u, o, cb) => cb(null, device));
+    await advance(9000);
+    expect(device.commands()).toEqual(start(5));
+  });
+
+  it('closing the app while the device is away tries once more to stop it', async () => {
+    await drop();
+    await advance(3000);
+    await act(async () => tree.unmount());
+    tree = null;
+    await advance(5000);
+    expect(device.commands()).toEqual(STOP);
+    expect(manager.cancelDeviceConnection).toHaveBeenLastCalledWith('device-1');
+  });
+
+  it('connects to another device when the one to stop stays away', async () => {
+    const other = fakeDevice('device-2');
+    manager.connectToDevice.mockImplementation(async () => other);
+    await drop();
+    await advance(33000); // the session has ended by itself
+    await scanFinds(other);
+    expect(other.sent).toEqual([]);
+    await advance(20000);
+    await scanFinds(other);
+    await advance(1000);
+    expect(other.sent).toContain('Q');
+    expect(other.commands()).toEqual([]);
+    expect(find(NOT_STOPPED)).toBeDefined();
+  });
+
+  it('strength lowered and raised again while disconnected stays at the lower one', async () => {
+    await drop();
+    await advance(3000);
+    await strengthButton('−');
+    await strengthButton('−');
+    await strengthButton('+');
+    await scanFinds(device);
+    await advance(4000);
+    expect(device.commands()).toEqual(['+', '-', '0', '3', '0', '3', 'D', 'E']);
+  });
+
+  it('strength raised during the session is kept on resume', async () => {
+    await strengthButton('+');
+    device.sent.length = 0;
+    await dropFor(3000);
+    await advance(4000);
+    expect(device.commands()).toEqual(start(6));
+  });
+
+  it('a double tap on Stop does not start a new session', async () => {
+    await press('■ Stop');
+    await advance(300);
+    await press('▶ Start');
+    await advance(5000);
+    expect(device.commands()).toEqual(STOP);
+    await press('▶ Start');
+    await advance(4000);
+    expect(device.commands()).toEqual([...STOP, ...start(5)]);
+  });
+
+  it('lets a device go when its services cannot be read, then connects again', async () => {
+    device.discoverAllServicesAndCharacteristics.mockRejectedValueOnce(new Error('discovery failed'));
+    manager.cancelDeviceConnection.mockClear();
+    await dropFor(3000);
+    expect(manager.cancelDeviceConnection).toHaveBeenCalledWith('device-1');
+    await advance(8000);
+    expect(device.commands()).toEqual(start(5));
   });
 });

@@ -256,11 +256,18 @@ on the commands sent to the BLE mock; keep it that way when changing them.
   sequence checks it before each command, so nothing follows a stop.
 - A session continues by itself only on its own device, and only when the connection is back
   within 30 seconds (`RESUME_WINDOW`). Otherwise it ends and the user has to press Start.
-- A stop that could not be delivered is remembered in `stopOwedRef` and sent on the next
-  connection to that device.
-- A session resumes at the lower of the strength at the dropout and the strength set now.
-- The countdown follows the clock, and each tick takes at least a second, so neither a
-  sleeping app nor a phone clock set back makes a session longer.
+- A device that has not received its whole stop is kept in `stopOwed`: the stop is repeated on
+  the same connection, then the connection is dropped and the stop sent on the next one. Until
+  then the screen says so, Start does nothing on that device, and for the first 20 seconds of a
+  scan other devices are ignored.
+- Only one stop is sent at a time (`stopDevice`); closing the app waits for it before
+  disconnecting.
+- A session resumes at the last strength the device got, or lower if the user lowered it since.
+  The calibration pulse of a resume stays within that strength; Start keeps the vendor's 5.
+- The countdown follows the clock, and each tick takes at least a second, so a phone clock set
+  back does not make a session longer. React Native pauses JS timers in the background, so a
+  session that runs out there is stopped only when the app runs again.
+- Start does nothing for a second after a session, because of a double tap on Stop.
 
 ## UI/UX Design
 
