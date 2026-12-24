@@ -194,7 +194,7 @@ All state managed via React hooks in the main component:
 - `strength` - Current intensity (1-9)
 - `timer` - Session duration in minutes
 - `remainingTime` - Countdown in seconds
-- `isRunning` - Whether timer is active
+- `isRunning` - Whether timer is active (for the screen; timers and listeners read `sessionRef`)
 - `battery`/`charging` - Device status
 - `selectedProgram` - Program picked in the program row (`PROGRAMS` in `App.js`; each only sets the timer, the device has no modes). Cleared when the timer is changed by hand; stored with each session in the log.
 
@@ -246,6 +246,21 @@ The app implements automatic keep-alive functionality to prevent the device from
 - AppState listener monitors app foreground/background transitions
 - All intervals are properly cleaned up on component unmount
 - Keepalive only runs when device is actively running a session
+
+## Sessions and Lost Connections
+
+These rules decide when the device stimulates. `__tests__/session.test.js` checks each of them
+on the commands sent to the BLE mock; keep it that way when changing them.
+
+- Every start, resume, stop and lost connection takes a new number in `runRef`. A start
+  sequence checks it before each command, so nothing follows a stop.
+- A session continues by itself only on its own device, and only when the connection is back
+  within 30 seconds (`RESUME_WINDOW`). Otherwise it ends and the user has to press Start.
+- A stop that could not be delivered is remembered in `stopOwedRef` and sent on the next
+  connection to that device.
+- A session resumes at the lower of the strength at the dropout and the strength set now.
+- The countdown follows the clock, and each tick takes at least a second, so neither a
+  sleeping app nor a phone clock set back makes a session longer.
 
 ## UI/UX Design
 

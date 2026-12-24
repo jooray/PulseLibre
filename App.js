@@ -51,6 +51,9 @@ const KEEPALIVE_INTERVAL = 10000; // Send keepalive every 10 seconds
 const STATUS_POLL_INTERVAL = 30000; // Poll battery status every 30 seconds (idle)
 const SESSION_POLL_INTERVAL = 3000; // Poll battery status every 3 seconds (during session)
 
+// A session goes on by itself only when the connection is back within this time
+const RESUME_WINDOW = 30000;
+
 // Persistent storage keys
 const STORAGE_KEY_STRENGTH = '@pulselibre/strength';
 const STORAGE_KEY_TIMER = '@pulselibre/timer';
@@ -158,13 +161,19 @@ const App = () => {
   const intervalRef = useRef(null);
   const keepaliveRef = useRef(null);
   const statusPollRef = useRef(null);
-  const sessionRef = useRef({}); // the running session as it is now, for the same readers
-  const sessionEndRef = useRef(null); // wall-clock end of the session
   const connectedDeviceRef = useRef(null); // what timers and listeners read: they outlive the render that made them
   const appStateRef = useRef(AppState.currentState);
   const disconnectSubscriptionRef = useRef(null);
-  const isReconnectingRef = useRef(false);
-  const sessionStartRef = useRef(null);
+  const connectingRef = useRef(false); // a connection attempt is under way
+  const reconnectTimerRef = useRef(null);
+  const mountedRef = useRef(false);
+  const strengthRef = useRef(strength);
+  const sessionRef = useRef(null); // the running session, null when there is none
+  // Every start, resume, stop and lost connection takes a new number. A start sequence
+  // sends its next command only while the number is still its own.
+  const runRef = useRef(0);
+  const nextRun = () => ++runRef.current;
+  const stopOwedRef = useRef(new Set()); // ids of devices that have not received their stop yet
 
   // Support ask: local state only, no network (the strip opens the checkout in the browser)
   const supportRef = useRef(Support.initialState());
@@ -281,6 +290,7 @@ const App = () => {
 
   // Request permissions on mount
   useEffect(() => {
+    mountedRef.current = true;
     requestBluetoothPermissions();
 
     // Listen for app state changes
@@ -288,9 +298,19 @@ const App = () => {
 
     return () => {
       subscription?.remove();
+      mountedRef.current = false;
+      nextRun();
+      clearTimeout(reconnectTimerRef.current);
       manager.stopDeviceScan();
-      if (connectedDevice) {
-        manager.cancelDeviceConnection(connectedDevice.id);
+      const device = connectedDeviceRef.current;
+      const wasRunning = sessionRef.current !== null;
+      connectedDeviceRef.current = null;
+      sessionRef.current = null;
+      if (device) {
+        // Nobody could stop the device any more, so stop it before letting it go
+        (wasRunning ? stopDevice(device) : Promise.resolve())
+          .then(() => manager.cancelDeviceConnection(device.id))
+          .catch(e => console.log('Could not disconnect:', e));
       }
       if (intervalRef.current) {
         clearInterval(intervalRef.current);
@@ -310,7 +330,7 @@ const App = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  sessionRef.current = { isRunning, strength };
+  strengthRef.current = strength;
 
   // Remember the connected device for the screen and for timers alike
   const rememberDevice = (device) => {
@@ -330,9 +350,22 @@ const App = () => {
     }
   };
 
+  // Look for the device again after a delay
+  const scanLater = ms => {
+    clearTimeout(reconnectTimerRef.current);
+    reconnectTimerRef.current = setTimeout(scanForDevices, ms);
+  };
+
   // Handle device disconnection - auto-reconnect
-  const handleDisconnection = () => {
+  const handleDisconnection = device => {
+    // A lost connection is reported by the event and by every failed write: act once
+    if (connectedDeviceRef.current !== device) return;
     console.log('Device disconnected, attempting to reconnect...');
+    nextRun();
+    const session = sessionRef.current;
+    if (session) {
+      session.lost = { msLeft: session.end - Date.now(), strength: strengthRef.current };
+    }
     rememberDevice(null);
     setBattery(null);
     setCharging(null);
@@ -347,15 +380,8 @@ const App = () => {
       statusPollRef.current = null;
     }
 
-    // Don't stop the timer - we'll resume when reconnected
-    // Auto-scan and reconnect
-    if (!isReconnectingRef.current) {
-      isReconnectingRef.current = true;
-      setTimeout(() => {
-        scanForDevices();
-        isReconnectingRef.current = false;
-      }, 1000); // Small delay before reconnecting
-    }
+    // The timer goes on: checkSession ends the session if the device stays away too long
+    scanLater(1000); // Small delay before reconnecting
   };
 
   // Keep screen awake while running
@@ -380,6 +406,7 @@ const App = () => {
 
       // Send strength level periodically to keep device alive
       keepaliveRef.current = setInterval(() => {
+        if (!sessionRef.current) return;
         console.log('Sending keepalive with current strength...');
         sendCommand(`${strength}\n`);
       }, KEEPALIVE_INTERVAL);
@@ -499,7 +526,7 @@ const App = () => {
 
   // Scan for BLE devices
   const scanForDevices = () => {
-    if (scanning || connectedDeviceRef.current) {
+    if (!mountedRef.current || scanning || connectingRef.current || connectedDeviceRef.current) {
       console.log('Scan already in progress or device already connected.');
       return;
     }
@@ -513,6 +540,11 @@ const App = () => {
         Alert.alert('Scan Error', error.message || JSON.stringify(error), [{ text: 'OK' }]);
         return;
       }
+
+      // One device can be reported several times before the scan stops
+      if (connectingRef.current || connectedDeviceRef.current) return;
+      // A running session belongs to its own device, not to another one nearby
+      if (sessionRef.current && sessionRef.current.deviceId !== device.id) return;
 
       if (device.name?.startsWith(DEVICE_NAME_PREFIX)) {
         console.log('Found device:', device.name);
@@ -537,6 +569,7 @@ const App = () => {
 
   // Connect to the BLE device
   const connectToDevice = async device => {
+    connectingRef.current = true;
     try {
       console.log(`Connecting to device: ${device.name}`);
       const connected = await manager.connectToDevice(device.id, { autoConnect: false });
@@ -545,6 +578,10 @@ const App = () => {
       // Discover services and characteristics
       await connected.discoverAllServicesAndCharacteristics();
       console.log('Services and characteristics discovered');
+      if (!mountedRef.current) {
+        await manager.cancelDeviceConnection(connected.id);
+        return;
+      }
 
       // Set up disconnection listener
       if (disconnectSubscriptionRef.current) {
@@ -554,14 +591,30 @@ const App = () => {
         connected.id,
         (error, disconnectedDevice) => {
           console.log('Device disconnected:', disconnectedDevice?.name, error?.message);
-          handleDisconnection();
+          handleDisconnection(connected);
         }
       );
 
+      checkSession(); // the session may have ended while the phone slept
       rememberDevice(connected);
+      connectingRef.current = false;
+
+      // Take the session over at once, so that a Stop from now on cancels it
+      const session = sessionRef.current;
+      const resuming = session?.deviceId === connected.id;
+      const run = resuming ? nextRun() : null;
+      if (resuming) {
+        // Strength raised while the user could not feel it is not applied
+        changeStrength(Math.min(session.lost.strength, strengthRef.current));
+        session.lost = null;
+      }
 
       // Subscribe to notifications
       subscribeToNotifications(connected);
+
+      if (stopOwedRef.current.has(connected.id)) {
+        await stopDevice(connected);
+      }
 
       // Query firmware version and device identity
       await queryDeviceInfo(connected);
@@ -569,39 +622,21 @@ const App = () => {
       // Query initial battery and charging status
       await queryDeviceStatus(connected);
 
-      // Start idle status polling
-      startStatusPolling(STATUS_POLL_INTERVAL);
+      if (connectedDeviceRef.current !== connected) return; // lost again meanwhile
 
-      // If a session was running, resume it with full start sequence
-      const session = sessionRef.current;
-      if (session.isRunning && sessionEndRef.current > Date.now()) {
+      if (resuming) {
         console.log('Resuming session after reconnection...');
-        await sendCommand('+\n', connected);
-        await sendCommand('-\n', connected);
-        await sleep(250);
-        await sendCommand('0\n', connected);
-        await sleep(450);
-        await sendCommand('5\n', connected);
-        await sleep(450);
-        await sendCommand('0\n', connected);
-        await sleep(450);
-        await sendCommand(`${sessionRef.current.strength}\n`, connected);
-        await sleep(250);
-        await sendCommand('D\n', connected);
-        await sendCommand('E\n', connected);
-        startStatusPolling(SESSION_POLL_INTERVAL);
+        await sendStartSequence(connected, run);
+      } else if (!sessionRef.current) {
+        // Start idle status polling
+        startStatusPolling(STATUS_POLL_INTERVAL);
       }
     } catch (error) {
+      connectingRef.current = false;
       console.error('Connection error:', error);
       // Don't show alert, just retry after a delay
       console.log('Will retry connection...');
-      setTimeout(() => {
-        if (!isReconnectingRef.current) {
-          isReconnectingRef.current = true;
-          scanForDevices();
-          isReconnectingRef.current = false;
-        }
-      }, 2000);
+      scanLater(2000);
     }
   };
 
@@ -704,11 +739,12 @@ const App = () => {
     }
   };
 
-  // Send a command to the device (writeWithResponse — for ramp commands: + and -)
-  const sendCommand = async (command, device = connectedDevice) => {
+  // Send a command to the device (writeWithResponse — for ramp commands: + and -).
+  // Tells whether the device got it.
+  const sendCommand = async (command, device = connectedDeviceRef.current) => {
     if (!device) {
       console.log('Device not connected. Cannot send command.');
-      return;
+      return false;
     }
 
     try {
@@ -730,63 +766,93 @@ const App = () => {
           base64Command
         );
       }
+      return true;
     } catch (error) {
       console.error('Failed to send command:', error);
       // Check if it's a disconnection error
       if (error.message?.includes('not connected') || error.message?.includes('disconnected')) {
         console.log('Device appears disconnected, triggering reconnection...');
-        handleDisconnection();
+        handleDisconnection(device);
       }
+      return false;
+    }
+  };
+
+  // Full startup ramp sequence (from official APK beginSession)
+  const sendStartSequence = async (device, run) => {
+    const step = async (command, pause = 0) => {
+      if (runRef.current !== run) return;
+      await sendCommand(`${command}\n`, device);
+      if (pause) await sleep(pause);
+    };
+    await step('+'); // rampUp (writeWithResponse)
+    await step('-', 250); // rampDown (writeWithResponse)
+    await step('0', 450); // level 0
+    await step('5', 450); // brief calibration pulse
+    await step('0', 450); // back to zero
+    await step(strengthRef.current, 250); // target intensity
+    await step('D'); // both sides
+    await step('E'); // LED intensity low (least distracting)
+
+    if (runRef.current === run) {
+      startStatusPolling(SESSION_POLL_INTERVAL); // fast polling during session
+    }
+  };
+
+  // Full stop sequence (from official APK endSession). Until all of it got through, the
+  // device is owed a stop and gets it on the next connection.
+  const stopDevice = async device => {
+    stopOwedRef.current.add(device.id);
+    const sent = [
+      await sendCommand('+\n', device), // rampUp (writeWithResponse)
+      await sendCommand('-\n', device), // rampDown (writeWithResponse)
+      await sendCommand('-\n', device), // endSession (writeWithResponse)
+    ];
+    if (sent.every(Boolean)) {
+      stopOwedRef.current.delete(device.id);
+      console.log('Device stopped.');
     }
   };
 
   // Handle Start Button Press
   const handleStart = async () => {
-    if (!connectedDevice) {
-      console.log('Cannot start - device not connected');
+    const device = connectedDeviceRef.current;
+    if (!device || sessionRef.current) {
+      console.log('Cannot start - device not connected or already running');
       return;
     }
 
     console.log('Start button pressed.');
     setAskVisible(false); // the support strip never shows during or right before a session
-    sessionStartRef.current = {
+    const run = nextRun();
+    stopOwedRef.current.delete(device.id);
+    sessionRef.current = {
       time: Date.now(),
       plannedSeconds: timer * 60,
       strength,
       program: selectedProgram,
+      deviceId: device.id,
+      end: Date.now() + timer * 60 * 1000,
+      secondsLeft: timer * 60,
+      lost: null, // time left and strength at the moment the connection was lost
     };
     setIsRunning(true);
     setRemainingTime(timer * 60); // Set remaining time in seconds
-    sessionEndRef.current = Date.now() + timer * 60 * 1000;
 
-    // Full startup ramp sequence (from official APK beginSession)
-    await sendCommand('+\n'); // rampUp (writeWithResponse)
-    await sendCommand('-\n'); // rampDown (writeWithResponse)
-    await sleep(250);
-    await sendCommand('0\n'); // level 0
-    await sleep(450);
-    await sendCommand('5\n'); // brief calibration pulse
-    await sleep(450);
-    await sendCommand('0\n'); // back to zero
-    await sleep(450);
-    await sendCommand(`${strength}\n`); // target intensity
-    await sleep(250);
-    await sendCommand('D\n'); // both sides
-    await sendCommand('E\n'); // LED intensity low (least distracting)
-
-    // Switch to fast polling during session
-    startStatusPolling(SESSION_POLL_INTERVAL);
-    console.log(`Session started for ${timer} minutes with strength ${strength}.`);
+    await sendStartSequence(device, run);
   };
 
   // Handle Stop Button Press
   const handleStop = async () => {
     console.log('Stop button pressed.');
+    nextRun();
     // Log the session before clearing state
-    if (sessionStartRef.current) {
-      const { time: startMs, plannedSeconds, strength: usedStrength, program } = sessionStartRef.current;
-      const elapsedMs = Date.now() - startMs;
-      const actualSeconds = Math.max(0, Math.min(plannedSeconds, Math.round(elapsedMs / 1000)));
+    const session = sessionRef.current;
+    if (session) {
+      const { time: startMs, plannedSeconds, strength: usedStrength, program } = session;
+      stopOwedRef.current.add(session.deviceId);
+      const msLeft = session.lost ? session.lost.msLeft : session.end - Date.now();
+      const actualSeconds = Math.max(0, Math.min(plannedSeconds, Math.round(plannedSeconds - msLeft / 1000)));
       const completed = actualSeconds >= plannedSeconds - 1;
       const newSession = {
         startTime: new Date(startMs).toISOString(),
@@ -798,7 +864,7 @@ const App = () => {
       };
       console.log('Logging session:', newSession);
       setSessions(prev => [newSession, ...prev]);
-      sessionStartRef.current = null;
+      sessionRef.current = null;
 
       // A finished session that counts is the moment of value for the support ask
       if (actualSeconds >= MIN_COUNTING_SECONDS && supportLoadedRef.current) {
@@ -815,15 +881,31 @@ const App = () => {
     setIsRunning(false);
     setRemainingTime(0); // Reset remaining time
 
-    if (connectedDevice) {
-      // Full stop sequence (from official APK endSession)
-      await sendCommand('+\n'); // rampUp (writeWithResponse)
-      await sendCommand('-\n'); // rampDown (writeWithResponse)
-      await sendCommand('-\n'); // endSession (writeWithResponse)
-      console.log('Device stopped.');
+    const device = connectedDeviceRef.current;
+    if (device) {
+      await stopDevice(device);
+      if (sessionRef.current) return; // started again meanwhile
       // Switch back to slow polling when idle
       startStatusPolling(STATUS_POLL_INTERVAL);
-      await queryDeviceStatus(connectedDevice); // Update status
+      await queryDeviceStatus(device); // Update status
+    }
+  };
+
+  // End the session when its time is up or the connection has been lost for too long
+  const checkSession = () => {
+    const session = sessionRef.current;
+    if (!session) return;
+    const msLeft = session.end - Date.now();
+    if (session.lost && session.lost.msLeft - msLeft > RESUME_WINDOW) {
+      handleStop();
+      Alert.alert(
+        'Session Ended',
+        'The connection to the device was lost for more than 30 seconds. When it is connected again, press Start to begin a new session.',
+        [{ text: 'OK' }]
+      );
+    } else if (msLeft <= 0) {
+      console.log('Timer ended.');
+      handleStop();
     }
   };
 
@@ -832,14 +914,15 @@ const App = () => {
     if (isRunning && remainingTime > 0) {
       console.log(`Timer started: ${remainingTime} seconds remaining.`);
       intervalRef.current = setInterval(() => {
-        // From the clock, not by counting ticks: ticks stop while the app sleeps
-        const left = Math.max(0, Math.ceil((sessionEndRef.current - Date.now()) / 1000));
-        setRemainingTime(left);
-        if (left === 0) {
-          clearInterval(intervalRef.current);
-          console.log('Timer ended.');
-          handleStop(); // Automatically stop when timer reaches zero
-        }
+        const session = sessionRef.current;
+        if (!session) return;
+        // From the clock, because ticks stop while the app sleeps. Each tick still takes at
+        // least a second, so setting the phone clock back does not make the session longer.
+        const now = Date.now();
+        session.secondsLeft = Math.min(session.secondsLeft - 1, Math.ceil((session.end - now) / 1000));
+        session.end = Math.min(session.end, now + session.secondsLeft * 1000);
+        setRemainingTime(Math.max(0, session.secondsLeft));
+        checkSession();
       }, 1000);
     }
 
@@ -854,12 +937,17 @@ const App = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isRunning]);
 
+  const changeStrength = value => {
+    strengthRef.current = value;
+    setStrength(value);
+  };
+
   // Handle Strength Change
   const handleStrengthChange = async value => {
-    setStrength(value);
+    changeStrength(value);
     console.log(`Strength slider changed to: ${value}`);
 
-    if (isRunning && connectedDevice) {
+    if (sessionRef.current && connectedDeviceRef.current) {
       await sendCommand(`${value}\n`); // Update strength
       console.log(`Strength updated to ${value} while running.`);
     }
@@ -1121,7 +1209,7 @@ const App = () => {
 
         {/* Control Buttons */}
         <View style={styles.controlsContainer}>
-          {connectedDevice ? (
+          {connectedDevice || isRunning ? (
             <TouchableOpacity
               style={[
                 styles.mainButton,
