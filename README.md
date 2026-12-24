@@ -94,8 +94,9 @@ npx react-native run-android
 
 1. **Install CocoaPods dependencies**:
    ```bash
+   bundle install
    cd ios
-   pod install
+   bundle exec pod install
    cd ..
    ```
 

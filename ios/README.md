@@ -1,7 +1,7 @@
 # iOS Build Setup Notes
 
 This documents the one-time environment setup needed to build PulseLibre with
-Xcode on this machine (Apple Silicon Mac, system Ruby 2.6.10), and the issues
+Xcode on an Apple Silicon Mac with Homebrew's Ruby, and the issues
 that had to be worked around. Kept here for future reference in case the
 environment needs to be rebuilt or another machine hits the same problems.
 
@@ -26,16 +26,14 @@ environment needs to be rebuilt or another machine hits the same problems.
    Without this, `xcodebuild` fails with "requires Xcode, but active
    developer directory ... is a command line tools instance".
 
-2. **Install a modern Bundler as a user gem.** The system Ruby (2.6.10) ships
-   with Bundler 1.17.2, which is too old to correctly resolve platform-specific
-   gems on a universal (arm64e/x86_64) Ruby build — it silently installs the
-   `x86_64-darwin` variant of native gems (e.g. `ffi`) on this arm64 machine,
-   which then fails at load time with `cannot load such file -- ffi_c`. This
-   is also why the Homebrew-installed global `pod` binary is broken here.
+2. **Use Homebrew's Ruby, not the system one.** macOS ships Ruby 2.6, which is too
+   old for the gems in `Gemfile.lock` (activesupport 7.2 needs Ruby 3.1 or newer).
+   Homebrew's Ruby brings a current Bundler with it.
 
    ```bash
-   gem install bundler -v 2.4.22 --user-install   # newest Bundler that still supports Ruby 2.6
-   export PATH="$HOME/.gem/ruby/2.6.0/bin:$PATH"   # put this in ~/.zshrc for iOS work
+   brew install ruby
+   export PATH="$(brew --prefix ruby)/bin:$PATH"   # put this in ~/.zshrc for iOS work
+   export LANG=en_US.UTF-8                         # CocoaPods needs a UTF-8 locale
    ```
 
 3. **Install JS dependencies:**
@@ -64,11 +62,11 @@ environment needs to be rebuilt or another machine hits the same problems.
   Xcode's clang assembler, that source build fails with
   `invalid CFI advance_loc expression`. Precompiled arm64 binaries work fine
   and are what should be used now.
-- **`Gemfile.lock`**: added the `arm64-darwin` platform (`bundle lock
-  --add-platform arm64-darwin`) so Bundler resolves precompiled arm64 native
-  gems for `ffi` and friends instead of `ruby`/`x86_64-darwin` variants.
-  `BUNDLED WITH` was bumped to `2.4.22` to match the Bundler version actually
-  used to install.
+- **`Gemfile.lock`**: lists the `arm64-darwin` platform, so Bundler takes the
+  precompiled arm64 `ffi` instead of building it.
+- **`Podfile.lock`**: has to follow the React Native version in `package-lock.json`.
+  When React Native changes, `pod install` stops with "could not find compatible
+  versions for pod"; run `bundle exec pod update --no-repo-update` and commit the file.
 
 ## Opening the project
 

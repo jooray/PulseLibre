@@ -49,7 +49,8 @@ npm start
 npx react-native run-android
 
 # Run on iOS (macOS only)
-cd ios && pod install && cd ..
+bundle install   # Ruby 3.1+, see ios/README.md
+cd ios && bundle exec pod install && cd ..
 npx react-native run-ios
 ```
 
